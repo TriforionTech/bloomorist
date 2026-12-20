@@ -8,6 +8,8 @@ use Filament\Widgets\StatsOverviewWidget\Stat;
 
 class StockTransferOverview extends BaseWidget
 {
+    protected static bool $isLazy = false;
+
     protected ?string $pollingInterval = null;
 
     protected function getStats(): array
@@ -18,13 +20,17 @@ class StockTransferOverview extends BaseWidget
         $totalQty = (int) $transfers->sum('quantity');
 
         // Nilai hasil transfer (nilai persediaan barang tujuan yang diperoleh)
-        $totalTargetValue = (float) $transfers->sum(function (StockTransfer $t) {
-            return (float) $t->quantity * (float) ($t->targetProduct?->harga_beli ?? 0);
+        $totalTargetValue = (float) $transfers->sum(function (StockTransfer $t): float {
+            $cost = (float) ($t->target_unit_cost ?? $t->targetProduct?->harga_beli ?? 0);
+
+            return (float) $t->quantity * $cost;
         });
 
         // Nilai barang asal (HPP produk sumber yang dikurangi)
-        $totalSourceValue = (float) $transfers->sum(function (StockTransfer $t) {
-            return (float) $t->quantity * (float) ($t->sourceProduct?->harga_beli ?? 0);
+        $totalSourceValue = (float) $transfers->sum(function (StockTransfer $t): float {
+            $cost = (float) ($t->source_unit_cost ?? $t->sourceProduct?->harga_beli ?? 0);
+
+            return (float) $t->quantity * $cost;
         });
 
         // Net varians nilai (Target Value - Source Value)

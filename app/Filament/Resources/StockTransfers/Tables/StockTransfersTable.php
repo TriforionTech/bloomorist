@@ -47,15 +47,56 @@ class StockTransfersTable
                     ->alignEnd()
                     ->sortable(),
 
+                TextColumn::make('source_value')
+                    ->label('NILAI BARANG ASAL')
+                    ->state(function (StockTransfer $record): string {
+                        $cost = (float) ($record->source_unit_cost ?? $record->sourceProduct?->harga_beli ?? 0);
+
+                        return 'Rp '.number_format($record->quantity * $cost, 0, ',', '.');
+                    })
+                    ->color('info')
+                    ->alignEnd()
+                    ->toggleable(),
+
                 TextColumn::make('target_value')
                     ->label('NILAI HASIL TRANSFER')
-                    ->state(function (StockTransfer $record) {
-                        $cost = (float) ($record->targetProduct?->harga_beli ?? 0);
+                    ->state(function (StockTransfer $record): string {
+                        $cost = (float) ($record->target_unit_cost ?? $record->targetProduct?->harga_beli ?? 0);
 
                         return 'Rp '.number_format($record->quantity * $cost, 0, ',', '.');
                     })
                     ->color('success')
                     ->weight('bold')
+                    ->alignEnd(),
+
+                TextColumn::make('variance_value')
+                    ->label('SELISIH (UNTUNG/RUGI)')
+                    ->state(function (StockTransfer $record): float {
+                        if ($record->variance_value !== null) {
+                            return (float) $record->variance_value;
+                        }
+
+                        $sourceCost = (float) ($record->source_unit_cost ?? $record->sourceProduct?->harga_beli ?? 0);
+                        $targetCost = (float) ($record->target_unit_cost ?? $record->targetProduct?->harga_beli ?? 0);
+
+                        return ($targetCost - $sourceCost) * $record->quantity;
+                    })
+                    ->formatStateUsing(function ($state): string {
+                        $val = (float) $state;
+                        $formatted = number_format(abs($val), 0, ',', '.');
+
+                        return match (true) {
+                            $val > 0 => "+Rp {$formatted} (Untung)",
+                            $val < 0 => "-Rp {$formatted} (Rugi)",
+                            default => 'Rp 0',
+                        };
+                    })
+                    ->badge()
+                    ->color(fn ($state): string => match (true) {
+                        (float) $state > 0 => 'success',
+                        (float) $state < 0 => 'danger',
+                        default => 'gray',
+                    })
                     ->alignEnd(),
 
                 TextColumn::make('keterangan')

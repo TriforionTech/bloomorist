@@ -4,8 +4,10 @@ namespace App\Filament\Resources\Products\Tables;
 
 use App\Filament\Resources\Products\ProductResource;
 use App\Models\InvoiceItem;
+use App\Models\Product;
 use App\Models\StockMovement;
 use App\Services\AccountingService;
+use App\Services\StockTransferService;
 use Filament\Actions\Action;
 use Filament\Actions\ActionGroup;
 use Filament\Actions\BulkAction;
@@ -17,6 +19,7 @@ use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
 use Filament\Notifications\Notification;
 use Filament\Schemas\Components\Grid;
+use Filament\Schemas\Components\Utilities\Get;
 use Filament\Support\Enums\Size;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Filters\Filter;
@@ -334,21 +337,61 @@ class ProductsTable
                     })
                     ->modalSubmitActionLabel('Simpan')
                     ->modalCancelActionLabel('Batal')
-                    ->form([
+                    ->form(fn ($record): array => [
                         Select::make('type')
                             ->label('Jenis Transaksi')
                             ->options([
                                 'in' => 'Stok Masuk (Masuk / Koreksi)',
                                 'out' => 'Stok Keluar (Rusak / Hilang)',
+                                'transfer' => 'Transfer ke Produk Lain',
                             ])
                             ->required()
+                            ->live()
                             ->native(false),
+                        Select::make('target_product_id')
+                            ->label('Produk Tujuan')
+                            ->options(fn () => Product::query()
+                                ->where('is_active', true)
+                                ->whereKeyNot($record->id)
+                                ->orderBy('nama')
+                                ->pluck('nama', 'id'))
+                            ->searchable()
+                            ->preload()
+                            ->live()
+                            ->visible(fn (Get $get): bool => $get('type') === 'transfer')
+                            ->required(fn (Get $get): bool => $get('type') === 'transfer')
+                            ->helperText(function (Get $get) use ($record): ?string {
+                                if ($get('type') !== 'transfer' || ! $get('target_product_id')) {
+                                    return null;
+                                }
+
+                                $target = Product::find($get('target_product_id'));
+                                if (! $target) {
+                                    return null;
+                                }
+
+                                $text = "Sisa Stok: {$target->stok} (Harga Beli: Rp ".number_format($target->harga_beli, 0, ',', '.').')';
+                                $rawQty = (int) str_replace('.', '', (string) ($get('quantity') ?? 0));
+
+                                if ($rawQty > 0) {
+                                    $variance = ((float) $target->harga_beli - (float) $record->harga_beli) * $rawQty;
+                                    $formatted = number_format(abs($variance), 0, ',', '.');
+                                    $text .= match (true) {
+                                        $variance > 0 => " | Estimasi Keuntungan: +Rp {$formatted}",
+                                        $variance < 0 => " | Estimasi Kerugian: -Rp {$formatted}",
+                                        default => ' | Selisih Biaya: Rp 0 (Seimbang)',
+                                    };
+                                }
+
+                                return $text;
+                            }),
                         TextInput::make('quantity')
                             ->label('Jumlah')
                             ->required()
                             ->numeric()
                             ->minValue(1)
                             ->maxLength(10)
+                            ->live(onBlur: true)
                             ->extraInputAttributes([
                                 'inputmode' => 'numeric',
                                 'min' => 1,
@@ -357,15 +400,17 @@ class ProductsTable
                             ->dehydrateStateUsing(fn ($state) => (int) str_replace('.', '', (string) ($state ?? 0))),
                         Textarea::make('notes')
                             ->label('Catatan Alasan')
-                            ->required()
-                            ->placeholder('Misal: 2 bunga layu tidak layak jual')
+                            ->required(fn (Get $get): bool => $get('type') !== 'transfer')
+                            ->placeholder(fn (Get $get): string => $get('type') === 'transfer'
+                                ? 'Misal: Perubahan ukuran/grade bunga'
+                                : 'Misal: 2 bunga layu tidak layak jual')
                             ->rows(3),
                     ])
                     ->action(function (array $data, $record) {
                         $qty = (int) $data['quantity'];
                         $type = $data['type'];
 
-                        if ($type === 'out' && $record->stok < $qty) {
+                        if (in_array($type, ['out', 'transfer'], true) && $record->stok < $qty) {
                             Notification::make()
                                 ->title('Stok Tidak Cukup')
                                 ->body("Tidak bisa mengurangi stok sebanyak {$qty}. Stok saat ini hanya {$record->stok}.")
@@ -387,6 +432,46 @@ class ProductsTable
                                 ->danger()
                                 ->persistent()
                                 ->send();
+
+                            return;
+                        }
+
+                        if ($type === 'transfer') {
+                            try {
+                                $transfer = app(StockTransferService::class)->execute([
+                                    'tanggal' => $today,
+                                    'source_product_id' => $record->id,
+                                    'target_product_id' => $data['target_product_id'],
+                                    'quantity' => $qty,
+                                    'keterangan' => $data['notes'] ?? null,
+                                ], Filament::auth()->id());
+
+                                $variance = (float) ($transfer->variance_value ?? 0);
+                                $varianceText = match (true) {
+                                    $variance > 0 => ' Keuntungan: +Rp '.number_format($variance, 0, ',', '.').'.',
+                                    $variance < 0 => ' Kerugian: -Rp '.number_format(abs($variance), 0, ',', '.').'.',
+                                    default => ' Selisih biaya: Rp 0.',
+                                };
+
+                                Notification::make()
+                                    ->success()
+                                    ->title('Stok Berhasil Ditransfer')
+                                    ->body("{$qty} {$record->nama} berhasil ditransfer ke {$transfer->targetProduct?->nama}.{$varianceText}")
+                                    ->send();
+                            } catch (\App\Exceptions\AccountingPeriodClosedException $e) {
+                                Notification::make()
+                                    ->title('Periode Akuntansi Sudah Ditutup')
+                                    ->body($e->getMessage())
+                                    ->danger()
+                                    ->persistent()
+                                    ->send();
+                            } catch (\Throwable $e) {
+                                Notification::make()
+                                    ->title('Gagal Mentransfer Stok')
+                                    ->body($e->getMessage())
+                                    ->danger()
+                                    ->send();
+                            }
 
                             return;
                         }

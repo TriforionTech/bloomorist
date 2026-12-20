@@ -2,8 +2,12 @@
 
 namespace App\Filament\Resources\StockTransfers\Pages;
 
+use App\Exceptions\AccountingPeriodClosedException;
 use App\Filament\Resources\StockTransfers\StockTransferResource;
+use App\Models\StockTransfer;
+use App\Services\StockTransferService;
 use Filament\Actions\CreateAction;
+use Filament\Notifications\Notification;
 use Filament\Resources\Pages\ManageRecords;
 
 class ManageStockTransfers extends ManageRecords
@@ -15,34 +19,27 @@ class ManageStockTransfers extends ManageRecords
         return [
             CreateAction::make()
                 ->modalWidth('2xl')
-                ->before(function (CreateAction $action, array $data) {
-                    $tanggal = $data['tanggal'] ?? now()->toDateString();
-                    $period = \App\Models\AccountingPeriod::where('start_date', '<=', $tanggal)
-                        ->where('end_date', '>=', $tanggal)
-                        ->first();
-
-                    if ($period && $period->isClosed()) {
-                        \Filament\Notifications\Notification::make()
-                            ->title('Periode Akuntansi Sudah Ditutup')
-                            ->body("Periode '{$period->label}' saat ini berstatus Ditutup (Tutup Buku). Transfer stok tidak dapat disimpan.")
-                            ->danger()
-                            ->persistent()
-                            ->send();
-
-                        $action->halt();
-                    }
-                })
-                ->after(function (\App\Models\StockTransfer $record) {
+                ->using(function (array $data, CreateAction $action): StockTransfer {
                     try {
-                        $accountingService = new \App\Services\AccountingService;
-                        $accountingService->createStockTransferJournal($record);
-                    } catch (\App\Exceptions\AccountingPeriodClosedException $e) {
-                        \Filament\Notifications\Notification::make()
+                        return app(StockTransferService::class)->execute($data);
+                    } catch (AccountingPeriodClosedException $e) {
+                        Notification::make()
                             ->title('Periode Akuntansi Sudah Ditutup')
                             ->body($e->getMessage())
                             ->danger()
                             ->persistent()
                             ->send();
+
+                        $action->halt();
+                    } catch (\RuntimeException $e) {
+                        Notification::make()
+                            ->title('Transfer Stok Gagal')
+                            ->body($e->getMessage())
+                            ->danger()
+                            ->persistent()
+                            ->send();
+
+                        $action->halt();
                     }
                 }),
         ];

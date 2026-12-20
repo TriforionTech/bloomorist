@@ -18,8 +18,8 @@ use Illuminate\Support\Collection;
  * Sumber tunggal metrik dashboard agar seluruh widget memakai definisi yang sama.
  *
  * Definisi:
- * - Pendapatan      : SUM(grand_total) invoice berstatus `paid` berdasarkan issued_date
- *                     (identik dengan jurnal penjualan 4101 yang diposting saat invoice lunas).
+ * - Pendapatan      : SUM(grand_total - ongkir) invoice berstatus `paid` berdasarkan issued_date
+ *                     (hanya produk bunga, packaging/Box, dan wrapper/Wrapping; tidak termasuk ongkir).
  * - Total Transaksi : seluruh invoice pada periode (semua status), sama seperti basis % Invoice Paid.
  * - AOV             : Pendapatan / jumlah invoice paid.
  * - Pengeluaran     : SUM(nominal) Expense berstatus `posted` berdasarkan tanggal pengeluaran.
@@ -27,6 +27,8 @@ use Illuminate\Support\Collection;
  */
 class DashboardMetricsService
 {
+    private const SALES_AMOUNT_SQL = 'CASE WHEN COALESCE(bl_invoices_t.grand_total, 0) > COALESCE(bl_invoices_t.ongkir, 0) THEN COALESCE(bl_invoices_t.grand_total, 0) - COALESCE(bl_invoices_t.ongkir, 0) ELSE 0 END';
+
     public const EXCLUDED_PRODUCT_NAMES = ['Box', 'Wrapping'];
 
     public const LOW_STOCK_THRESHOLD = 10;
@@ -65,7 +67,7 @@ class DashboardMetricsService
     public function invoiceSummary(DashboardPeriod $period): array
     {
         $row = $this->applyPeriod(Invoice::query(), $period)
-            ->selectRaw("COUNT(*) AS total_count, COALESCE(SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END), 0) AS paid_count, COALESCE(SUM(CASE WHEN status = 'paid' THEN grand_total ELSE 0 END), 0) AS revenue")
+            ->selectRaw("COUNT(*) AS total_count, COALESCE(SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END), 0) AS paid_count, COALESCE(SUM(CASE WHEN status = 'paid' THEN ".self::SALES_AMOUNT_SQL.' ELSE 0 END), 0) AS revenue')
             ->first();
 
         return [
@@ -175,7 +177,7 @@ class DashboardMetricsService
         $query = Invoice::query()
             ->leftJoin('bl_customers_t', 'bl_invoices_t.customer_id', '=', 'bl_customers_t.id')
             ->where('bl_invoices_t.status', 'paid')
-            ->selectRaw('bl_invoices_t.customer_id AS customer_id, bl_invoices_t.customer_name AS invoice_customer_name, bl_customers_t.nama AS customer_nama, COUNT(*) AS invoices, SUM(bl_invoices_t.grand_total) AS total')
+            ->selectRaw('bl_invoices_t.customer_id AS customer_id, bl_invoices_t.customer_name AS invoice_customer_name, bl_customers_t.nama AS customer_nama, COUNT(*) AS invoices, SUM('.self::SALES_AMOUNT_SQL.') AS total')
             ->groupBy('bl_invoices_t.customer_id', 'bl_invoices_t.customer_name', 'bl_customers_t.nama');
 
         $this->applyPeriod($query, $period, 'bl_invoices_t.issued_date');
@@ -229,7 +231,7 @@ class DashboardMetricsService
         }
 
         $paid = $this->applyDateRange(Invoice::query()->where('status', 'paid'), $start, $end)
-            ->selectRaw('issued_date AS issued, SUM(grand_total) AS total')
+            ->selectRaw('issued_date AS issued, SUM('.self::SALES_AMOUNT_SQL.') AS total')
             ->groupBy('issued_date')
             ->get();
 
@@ -295,12 +297,13 @@ class DashboardMetricsService
             ->where('status', 'paid')
             ->where('issued_date', '>=', $day->toDateString())
             ->where('issued_date', '<', $day->addDay()->toDateString())
-            ->get(['created_at', 'grand_total']);
+            ->get(['created_at', 'grand_total', 'ongkir']);
 
         $perHour = [];
         foreach ($rows as $row) {
             $hour = (int) ($row->created_at?->hour ?? 0);
-            $perHour[$hour] = ($perHour[$hour] ?? 0) + (float) $row->grand_total;
+            $salesAmount = max(0.0, (float) ($row->grand_total ?? 0) - (float) ($row->ongkir ?? 0));
+            $perHour[$hour] = ($perHour[$hour] ?? 0) + $salesAmount;
         }
 
         if ($perHour === []) {

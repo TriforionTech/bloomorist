@@ -96,7 +96,7 @@ class StatsOverview extends BaseWidget
                 $period,
                 'Pendapatan',
                 $this->formatRupiah($summary['revenue']),
-                "Dari {$summary['paid_count']} invoice lunas",
+                "Dari {$summary['paid_count']} invoice lunas · tanpa ongkir",
                 'heroicon-o-banknotes',
                 'primary',
                 $summary['revenue'],
