@@ -11,6 +11,7 @@ use Filament\Forms\Components\TextInput;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Schema;
+use Illuminate\Database\Eloquent\Builder;
 
 class StockTransferForm
 {
@@ -61,8 +62,10 @@ class StockTransferForm
                         TextInput::make('quantity')
                             ->label('Jumlah Transfer')
                             ->numeric()
+                            ->integer()
                             ->required()
                             ->minValue(1)
+                            ->live(onBlur: true)
                             ->maxValue(function (Get $get) {
                                 if (! $get('source_product_id')) {
                                     return null;
@@ -74,10 +77,16 @@ class StockTransferForm
 
                         Select::make('source_product_id')
                             ->label('Produk Asal (Sumber)')
-                            ->relationship('sourceProduct', 'nama')
+                            ->relationship(
+                                name: 'sourceProduct',
+                                titleAttribute: 'nama',
+                                modifyQueryUsing: fn (Builder $query, string $operation) => $operation === 'create'
+                                    ? $query->where('is_active', true)
+                                    : $query,
+                            )
                             ->searchable()
                             ->preload()
-                            ->live(onBlur: true)
+                            ->live()
                             ->required()
                             ->helperText(function (Get $get) {
                                 if (! $get('source_product_id')) {
@@ -90,18 +99,44 @@ class StockTransferForm
 
                         Select::make('target_product_id')
                             ->label('Produk Tujuan')
-                            ->relationship('targetProduct', 'nama')
+                            ->relationship(
+                                name: 'targetProduct',
+                                titleAttribute: 'nama',
+                                modifyQueryUsing: fn (Builder $query, string $operation) => $operation === 'create'
+                                    ? $query->where('is_active', true)
+                                    : $query,
+                            )
                             ->searchable()
                             ->preload()
+                            ->live()
                             ->required()
                             ->different('source_product_id')
                             ->helperText(function (Get $get) {
                                 if (! $get('target_product_id')) {
                                     return null;
                                 }
-                                $product = Product::find($get('target_product_id'));
+                                $target = Product::find($get('target_product_id'));
+                                if (! $target) {
+                                    return null;
+                                }
 
-                                return $product ? "Sisa Stok: {$product->stok} (Harga Beli: Rp ".number_format($product->harga_beli, 0, ',', '.').')' : null;
+                                $text = "Sisa Stok: {$target->stok} (Harga Beli: Rp ".number_format($target->harga_beli, 0, ',', '.').')';
+
+                                if ($get('source_product_id') && (int) ($get('quantity') ?? 0) > 0) {
+                                    $source = Product::find($get('source_product_id'));
+                                    if ($source) {
+                                        $qty = (int) $get('quantity');
+                                        $variance = ((float) $target->harga_beli - (float) $source->harga_beli) * $qty;
+                                        $formatted = number_format(abs($variance), 0, ',', '.');
+                                        $text .= match (true) {
+                                            $variance > 0 => " | Estimasi Keuntungan: +Rp {$formatted}",
+                                            $variance < 0 => " | Estimasi Kerugian: -Rp {$formatted}",
+                                            default => ' | Selisih Biaya: Rp 0 (Seimbang)',
+                                        };
+                                    }
+                                }
+
+                                return $text;
                             }),
 
                         Textarea::make('keterangan')

@@ -19,7 +19,7 @@ class TopCustomers extends ChartWidget
 
     protected ?string $heading = 'Pelanggan Teratas';
 
-    protected ?string $description = 'Top 10 pelanggan berdasarkan total belanja (invoice lunas)';
+    protected ?string $description = 'Top 10 pelanggan berdasarkan total belanja (invoice lunas, tanpa ongkir)';
 
     protected string $view = 'filament.widgets.dashboard-chart';
 

@@ -2,14 +2,19 @@
 
 namespace App\Services;
 
+use App\Exceptions\AccountingPeriodClosedException;
 use App\Models\AccountingPeriod;
 use App\Models\ChartOfAccount;
 use App\Models\Expense;
 use App\Models\GeneralJournal;
 use App\Models\Invoice;
 use App\Models\JournalItem;
+use App\Models\Product;
+use App\Models\StockMovement;
 use App\Models\StockOpname;
+use App\Models\User;
 use Carbon\Carbon;
+use Filament\Facades\Filament;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -346,82 +351,180 @@ class AccountingService
 
     /**
      * Create journal entries for a stock transfer.
-     * Records the transfer between two products and records any price variance as gain/loss.
+     * Records the transfer between two products, logs stock movements, and records any price variance as gain/loss.
      */
-    public function createStockTransferJournal(\App\Models\StockTransfer $transfer): ?GeneralJournal
+    public function createStockTransferJournal(\App\Models\StockTransfer $transfer, ?int $userId = null): ?GeneralJournal
     {
-        return DB::transaction(function () use ($transfer) {
-            $coaPersediaan = ChartOfAccount::where('kode_akun', '1104')->first();
-            $coaPendapatanLain = ChartOfAccount::where('kode_akun', '4104')->first();
-            $coaBebanLain = ChartOfAccount::where('kode_akun', '6108')->first();
+        return DB::transaction(function () use ($transfer, $userId) {
+            $existing = GeneralJournal::where('reference_id', $transfer->id)
+                ->where('source_type', 'STOCK_TRANSFER')
+                ->first();
 
-            if (! $coaPersediaan || ! $coaPendapatanLain || ! $coaBebanLain) {
-                return null;
+            if ($existing) {
+                return $existing;
             }
 
-            $sourceProduct = $transfer->sourceProduct;
-            $targetProduct = $transfer->targetProduct;
-            $quantity = $transfer->quantity;
+            $transferDate = $transfer->tanggal ? Carbon::parse($transfer->tanggal) : now();
+            $period = AccountingPeriod::where('start_date', '<=', $transferDate->toDateString())
+                ->where('end_date', '>=', $transferDate->toDateString())
+                ->first();
 
-            $sourceValue = $quantity * $sourceProduct->harga_beli;
-            $targetValue = $quantity * $targetProduct->harga_beli;
+            if ($period && $period->isClosed()) {
+                throw new AccountingPeriodClosedException(
+                    "Periode akuntansi '{$period->label}' sudah ditutup (Tutup Buku). Transfer stok tidak dapat dicatat."
+                );
+            }
 
-            $journal = GeneralJournal::create([
-                'tanggal' => $transfer->tanggal->toDateString(),
-                'no_bukti' => $this->generateNoBukti('TRF'),
-                'keterangan' => "Transfer Stok: {$quantity} {$sourceProduct->nama} ke {$targetProduct->nama}".($transfer->keterangan ? " - {$transfer->keterangan}" : ''),
-                'reference_id' => $transfer->id,
-                'source_type' => 'STOCK_TRANSFER',
-            ]);
+            $sourceId = (int) $transfer->source_product_id;
+            $targetId = (int) $transfer->target_product_id;
+            $quantity = (int) $transfer->quantity;
 
-            // Sync journal date
-            $journal->created_at = $transfer->tanggal;
-            $journal->save(['timestamps' => false]);
+            if ($quantity <= 0) {
+                throw new \RuntimeException('Jumlah transfer harus lebih besar dari 0.');
+            }
 
-            // Debit target inventory
-            JournalItem::create([
-                'journal_id' => $journal->id,
-                'coa_id' => $coaPersediaan->id,
-                'kode_coa' => $coaPersediaan->kode_akun,
-                'debit' => $targetValue,
-                'kredit' => 0,
-            ]);
+            if ($sourceId === $targetId) {
+                throw new \RuntimeException('Produk asal dan produk tujuan tidak boleh sama.');
+            }
 
-            // Credit source inventory
-            JournalItem::create([
-                'journal_id' => $journal->id,
-                'coa_id' => $coaPersediaan->id,
-                'kode_coa' => $coaPersediaan->kode_akun,
-                'debit' => 0,
-                'kredit' => $sourceValue,
-            ]);
+            $locked = Product::query()
+                ->whereKey([min($sourceId, $targetId), max($sourceId, $targetId)])
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
 
+            $sourceProduct = $locked->get($sourceId);
+            $targetProduct = $locked->get($targetId);
+
+            if (! $sourceProduct || ! $targetProduct) {
+                throw new \RuntimeException('Produk asal atau produk tujuan tidak ditemukan.');
+            }
+
+            if ($sourceProduct->stok < $quantity) {
+                throw new \RuntimeException(
+                    "Stok {$sourceProduct->nama} tidak mencukupi. Stok saat ini: {$sourceProduct->stok}, dibutuhkan: {$quantity}."
+                );
+            }
+
+            $sourceUnitCost = (float) ($transfer->source_unit_cost ?? $sourceProduct->harga_beli);
+            $targetUnitCost = (float) ($transfer->target_unit_cost ?? $targetProduct->harga_beli);
+            $sourceValue = (int) round($quantity * $sourceUnitCost);
+            $targetValue = (int) round($quantity * $targetUnitCost);
             $variance = $targetValue - $sourceValue;
 
-            if ($variance > 0) {
-                // Gain -> Credit Pendapatan Lain-lain
-                JournalItem::create([
-                    'journal_id' => $journal->id,
-                    'coa_id' => $coaPendapatanLain->id,
-                    'kode_coa' => $coaPendapatanLain->kode_akun,
-                    'debit' => 0,
-                    'kredit' => $variance,
-                ]);
-            } elseif ($variance < 0) {
-                // Loss -> Debit Beban Lain-lain
-                JournalItem::create([
-                    'journal_id' => $journal->id,
-                    'coa_id' => $coaBebanLain->id,
-                    'kode_coa' => $coaBebanLain->kode_akun,
-                    'debit' => abs($variance),
-                    'kredit' => 0,
+            if ($transfer->source_unit_cost === null || $transfer->target_unit_cost === null || $transfer->variance_value === null) {
+                $transfer->update([
+                    'source_unit_cost' => $sourceUnitCost,
+                    'target_unit_cost' => $targetUnitCost,
+                    'variance_value' => $variance,
                 ]);
             }
 
-            // Deduct stock from source
+            $journal = null;
+
+            if ($sourceValue > 0 || $targetValue > 0) {
+                $coaPersediaan = ChartOfAccount::where('kode_akun', '1104')->first();
+                $coaPendapatanLain = ChartOfAccount::where('kode_akun', '4104')->first();
+                $coaBebanLain = ChartOfAccount::where('kode_akun', '6108')->first();
+
+                if (! $coaPersediaan) {
+                    throw new \RuntimeException('Akun Persediaan (1104) tidak ditemukan. Pastikan Chart of Accounts sudah lengkap.');
+                }
+
+                if ($variance > 0 && ! $coaPendapatanLain) {
+                    throw new \RuntimeException('Akun Pendapatan Lain-Lain (4104) tidak ditemukan untuk mencatat keuntungan selisih biaya transfer.');
+                }
+
+                if ($variance < 0 && ! $coaBebanLain) {
+                    throw new \RuntimeException('Akun Beban Lain-Lain (6108) tidak ditemukan untuk mencatat kerugian selisih biaya transfer.');
+                }
+
+                $journal = GeneralJournal::create([
+                    'tanggal' => $transferDate->toDateString(),
+                    'no_bukti' => $this->generateNoBukti('TRF'),
+                    'keterangan' => "Transfer Stok: {$quantity} {$sourceProduct->nama} ke {$targetProduct->nama}".($transfer->keterangan ? " - {$transfer->keterangan}" : ''),
+                    'reference_id' => $transfer->id,
+                    'source_type' => 'STOCK_TRANSFER',
+                ]);
+
+                $journal->created_at = $transferDate;
+                $journal->save(['timestamps' => false]);
+
+                if ($targetValue > 0) {
+                    JournalItem::create([
+                        'journal_id' => $journal->id,
+                        'coa_id' => $coaPersediaan->id,
+                        'kode_coa' => $coaPersediaan->kode_akun,
+                        'debit' => $targetValue,
+                        'kredit' => 0,
+                    ]);
+                }
+
+                if ($sourceValue > 0) {
+                    JournalItem::create([
+                        'journal_id' => $journal->id,
+                        'coa_id' => $coaPersediaan->id,
+                        'kode_coa' => $coaPersediaan->kode_akun,
+                        'debit' => 0,
+                        'kredit' => $sourceValue,
+                    ]);
+                }
+
+                if ($variance > 0) {
+                    JournalItem::create([
+                        'journal_id' => $journal->id,
+                        'coa_id' => $coaPendapatanLain->id,
+                        'kode_coa' => $coaPendapatanLain->kode_akun,
+                        'debit' => 0,
+                        'kredit' => $variance,
+                    ]);
+                } elseif ($variance < 0) {
+                    JournalItem::create([
+                        'journal_id' => $journal->id,
+                        'coa_id' => $coaBebanLain->id,
+                        'kode_coa' => $coaBebanLain->kode_akun,
+                        'debit' => abs($variance),
+                        'kredit' => 0,
+                    ]);
+                }
+            }
+
             $sourceProduct->decrement('stok', $quantity);
-            // Add stock to target
             $targetProduct->increment('stok', $quantity);
+
+            $resolvedUserId = $userId ?? Filament::auth()->id() ?? auth()->id() ?? User::value('id');
+
+            if ($resolvedUserId !== null) {
+                $referenceId = $journal?->no_bukti ?? 'TRF-'.$transfer->id;
+                $suffix = $transfer->keterangan ? " - {$transfer->keterangan}" : '';
+
+                $outMovement = StockMovement::create([
+                    'product_id' => $sourceProduct->id,
+                    'type' => 'out',
+                    'quantity' => $quantity,
+                    'reference_id' => $referenceId,
+                    'notes' => "Transfer Stok ke {$targetProduct->nama}{$suffix}",
+                    'user_id' => $resolvedUserId,
+                ]);
+
+                $inMovement = StockMovement::create([
+                    'product_id' => $targetProduct->id,
+                    'type' => 'in',
+                    'quantity' => $quantity,
+                    'reference_id' => $referenceId,
+                    'notes' => "Transfer Stok dari {$sourceProduct->nama}{$suffix}",
+                    'user_id' => $resolvedUserId,
+                ]);
+
+                if ($transfer->tanggal && ! $transfer->tanggal->isToday()) {
+                    $movementTimestamp = $transferDate->copy()->setTimeFrom(now());
+                    $outMovement->created_at = $movementTimestamp;
+                    $outMovement->save(['timestamps' => false]);
+                    $inMovement->created_at = $movementTimestamp;
+                    $inMovement->save(['timestamps' => false]);
+                }
+            }
 
             return $journal;
         });

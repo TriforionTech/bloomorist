@@ -17,6 +17,9 @@ class StockTransfer extends Model
         'source_product_id',
         'target_product_id',
         'quantity',
+        'source_unit_cost',
+        'target_unit_cost',
+        'variance_value',
         'keterangan',
     ];
 
@@ -24,6 +27,9 @@ class StockTransfer extends Model
     {
         return [
             'tanggal' => 'date',
+            'source_unit_cost' => 'float',
+            'target_unit_cost' => 'float',
+            'variance_value' => 'float',
         ];
     }
 

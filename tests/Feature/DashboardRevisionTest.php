@@ -352,4 +352,91 @@ class DashboardRevisionTest extends TestCase
             ->assertActionExists('newInvoice')
             ->assertActionHasUrl('newInvoice', GenerateInvoice::getUrl());
     }
+
+    public function test_dashboard_sales_exclude_ongkir_and_include_flower_box_and_wrapping(): void
+    {
+        $invoice = Invoice::create([
+            'invoice_number' => 'INV-ONGKIR-1',
+            'customer_type' => 'non_member',
+            'customer_name' => 'Siti',
+            'ongkir' => 50000,
+            'subtotal' => 0,
+            'grand_total' => 0,
+            'issued_date' => '2026-10-25',
+            'status' => 'pending',
+        ]);
+
+        // Flower: 200.000, Box: 35.000, Wrapping: 20.000 => items total = 255.000
+        // With ongkir 50.000 => grand_total = 305.000
+        InvoiceItem::create([
+            'invoice_id' => $invoice->id,
+            'product_id' => null,
+            'snapshot_sku' => 'FLW-MAW-001',
+            'snapshot_name' => 'Mawar Merah',
+            'quantity' => 2,
+            'unit_price' => 100000,
+            'normal_price' => 200000,
+            'discount_price' => 200000,
+        ]);
+        InvoiceItem::create([
+            'invoice_id' => $invoice->id,
+            'product_id' => null,
+            'snapshot_sku' => 'PKG-BOX-001',
+            'snapshot_name' => 'Box',
+            'quantity' => 1,
+            'unit_price' => 35000,
+            'normal_price' => 35000,
+            'discount_price' => 35000,
+        ]);
+        InvoiceItem::create([
+            'invoice_id' => $invoice->id,
+            'product_id' => null,
+            'snapshot_sku' => 'PKG-WRP-001',
+            'snapshot_name' => 'Wrapping',
+            'quantity' => 1,
+            'unit_price' => 20000,
+            'normal_price' => 20000,
+            'discount_price' => 20000,
+        ]);
+
+        // Trigger InvoiceObserver recalculation & mark as paid
+        $invoice->status = 'paid';
+        $invoice->save();
+        $invoice->refresh();
+
+        $this->assertEquals(200000, $invoice->subtotal);
+        $this->assertEquals(305000, $invoice->grand_total);
+
+        $metrics = app(DashboardMetricsService::class);
+        $now = CarbonImmutable::parse('2026-10-25');
+
+        $summary = $metrics->invoiceSummary(DashboardPeriod::fromFilters(['filter_preset' => 'this_month'], $now));
+        $this->assertEquals(255000, $summary['revenue']);
+
+        $daily = $metrics->salesSeries(DashboardPeriod::fromFilters(['filter_preset' => 'this_month'], $now));
+        $this->assertEquals(255000, $daily['total']);
+
+        $monthly = $metrics->salesSeries(DashboardPeriod::fromFilters(['filter_preset' => 'ytd'], $now));
+        $this->assertEquals(255000, $monthly['total']);
+
+        $hourly = $metrics->salesSeries(DashboardPeriod::fromFilters(['filter_preset' => 'today'], $now));
+        $this->assertSame('hour', $hourly['interval']);
+        $this->assertEquals(255000, $hourly['total']);
+
+        $customers = $metrics->topCustomers(DashboardPeriod::fromFilters(['filter_preset' => 'this_month'], $now));
+        $this->assertEquals(255000, $customers->first()['total']);
+
+        Livewire::test(StatsOverview::class)
+            ->assertSee('Rp 255.000')
+            ->assertDontSee('Rp 305.000')
+            ->assertSee('tanpa ongkir');
+
+        Livewire::test(SalesChart::class)
+            ->assertSee('Rp 255.000')
+            ->assertDontSee('Rp 305.000');
+
+        Livewire::test(SalesInsights::class)
+            ->assertSee('Rp 255.000')
+            ->assertDontSee('Rp 305.000');
+    }
 }
